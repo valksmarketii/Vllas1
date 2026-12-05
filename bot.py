@@ -2,9 +2,10 @@ import datetime
 import json
 import os
 import re
-from typing import Optional
-
+import asyncio
 import discord
+from discord import ui
+from typing import Optional
 from discord.ext import commands
 
 DATA_FILE = "yatisoul_mod_data.json"
@@ -470,7 +471,6 @@ class RolePanelView(discord.ui.View):
 
 # -------------------- BOT DEFINITION --------------------
 
-
 class YatisoulBot(commands.Bot):
     def __init__(self):
         intents = discord.Intents.default()
@@ -481,6 +481,11 @@ class YatisoulBot(commands.Bot):
     async def setup_hook(self) -> None:
         self.add_view(SupportPanelView())
         self.add_view(RolePanelView())
+        # Register your new persistent MM views here too:
+        self.add_view(MMPanelView())
+        self.add_view(MMInfoView())
+        self.add_view(DoneView())
+        self.add_view(ClaimTicketView())
 
 
 bot = YatisoulBot()
@@ -489,6 +494,7 @@ bot = YatisoulBot()
 @bot.event
 async def on_ready():
     print(f"Logged in as {bot.user} (ID: {bot.user.id})")
+    
 
 
 @bot.event
@@ -968,6 +974,424 @@ async def howmod_cmd(ctx: commands.Context):
         inline=False,
     )
     await ctx.send(embed=embed)
+
+
+CONFIG = {
+    "MM_TEAM_ROLE_NAME": "MM TEAM",
+    "YES_ROLE_NAME": "yatisoul fan",
+    "JAIL_ROLE_NAME": "jailed",
+    "TICKET_CATEGORY_NAME": "MM Tickets",
+}
+
+pending_trades: dict[int, int] = {}
+
+
+class TradeDetailsModal(ui.Modal, title="Middleman Trade Request"):
+    giving = ui.TextInput(
+        label="What are YOU giving? (Trader 1)",
+        placeholder="e.g., Perm Dragon / 2,500 Robux / Limited Item",
+        style=discord.TextStyle.paragraph,
+        required=True,
+    )
+    receiving = ui.TextInput(
+        label="What are YOU receiving? (From Trader 2)",
+        placeholder="e.g., $20 LTC / UPI / Gamepass / Fruits",
+        style=discord.TextStyle.paragraph,
+        required=True,
+    )
+
+    def __init__(self, trader2_id: int):
+        super().__init__()
+        self.trader2_id = trader2_id
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+
+        guild = interaction.guild
+        trader1 = interaction.user
+        mm_role = discord.utils.get(guild.roles, name=CONFIG["MM_TEAM_ROLE_NAME"])
+        if not mm_role:
+            await interaction.followup.send(
+                f"Configuration Error: Role **{CONFIG['MM_TEAM_ROLE_NAME']}** was not found.",
+                ephemeral=True,
+            )
+            return
+
+        category = discord.utils.get(guild.categories, name=CONFIG["TICKET_CATEGORY_NAME"])
+        if not category:
+            category = await guild.create_category(CONFIG["TICKET_CATEGORY_NAME"])
+
+        overwrites = {
+            guild.default_role: discord.PermissionOverwrite(view_channel=False),
+            trader1: discord.PermissionOverwrite(
+                view_channel=True, send_messages=True, read_message_history=True
+            ),
+            discord.Object(id=self.trader2_id): discord.PermissionOverwrite(
+                view_channel=True, send_messages=True, read_message_history=True
+            ),
+            mm_role: discord.PermissionOverwrite(
+                view_channel=True, send_messages=True, read_message_history=True
+            ),
+            guild.me: discord.PermissionOverwrite(
+                view_channel=True,
+                send_messages=True,
+                read_message_history=True,
+                manage_channels=True,
+            ),
+        }
+
+        safe_name = re.sub(r"[^a-z0-9-]", "", trader1.name.lower()) or str(trader1.id)
+        ticket_channel = await guild.create_text_channel(
+            name=f"mm-{safe_name}",
+            category=category,
+            topic=f"T1:{trader1.id} | T2:{self.trader2_id}",
+            overwrites=overwrites,
+        )
+
+        embed = discord.Embed(
+            title="🛡️ Official Middleman Escrow Ticket",
+            description=(
+                "Welcome to your private trade room. Please wait for an available member of the "
+                f"**{CONFIG['MM_TEAM_ROLE_NAME']}** to claim this ticket.\n\n"
+                "⚠️ *Never drop items or send payments until a Middleman has claimed and confirmed.*"
+            ),
+            color=0x2ECC71,
+        )
+        embed.add_field(name="👤 Trader 1 (Requester)", value=trader1.mention, inline=True)
+        embed.add_field(name="👤 Trader 2 (Partner)", value=f"<@{self.trader2_id}>", inline=True)
+        embed.add_field(name="\u200b", value="\u200b", inline=True)
+        embed.add_field(
+            name="📤 Trader 1 is Giving",
+            value=f"```{self.giving.value}```",
+            inline=False,
+        )
+        embed.add_field(
+            name="📥 Trader 1 is Receiving",
+            value=f"```{self.receiving.value}```",
+            inline=False,
+        )
+        if guild.icon:
+            embed.set_thumbnail(url=guild.icon.url)
+        embed.set_footer(text=f"{guild.name} • Verified Escrow System")
+
+        await ticket_channel.send(
+            content=f"{mm_role.mention} | {trader1.mention} <@{self.trader2_id}>",
+            embed=embed,
+            view=ClaimTicketView(),
+        )
+
+        await interaction.followup.send(
+            f"✅ Your private Middleman ticket is ready: {ticket_channel.mention}",
+            ephemeral=True,
+        )
+
+
+class TraderSelectView(ui.View):
+    def __init__(self):
+        super().__init__(timeout=120)
+
+    @ui.select(
+        cls=ui.UserSelect,
+        placeholder="🔍 Search and select your trading partner in this server...",
+        min_values=1,
+        max_values=1,
+    )
+    async def select_partner(self, interaction: discord.Interaction, select: ui.UserSelect):
+        partner = select.values[0]
+        if partner.id == interaction.user.id:
+            await interaction.response.send_message(
+                "❌ You cannot select yourself as your trading partner.", ephemeral=True
+            )
+            return
+
+        pending_trades[interaction.user.id] = partner.id
+        await interaction.response.send_modal(TradeDetailsModal(trader2_id=partner.id))
+
+
+class ClaimTicketView(ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @ui.button(
+        label="Claim Ticket",
+        emoji="🙋‍♂️",
+        style=discord.ButtonStyle.success,
+        custom_id="btn_claim_ticket",
+    )
+    async def claim_ticket(self, interaction: discord.Interaction, button: ui.Button):
+        guild = interaction.guild
+        mm_role = discord.utils.get(guild.roles, name=CONFIG["MM_TEAM_ROLE_NAME"])
+
+        if not mm_role or mm_role not in interaction.user.roles:
+            await interaction.response.send_message(
+                f"❌ Only verified members with **{CONFIG['MM_TEAM_ROLE_NAME']}** can claim this ticket.",
+                ephemeral=True,
+            )
+            return
+
+        topic = interaction.channel.topic or ""
+        t1_match = re.search(r"T1:(\d+)", topic)
+        t2_match = re.search(r"T2:(\d+)", topic)
+        if not t1_match or not t2_match:
+            await interaction.response.send_message(
+                "❌ Could not verify Trader 1 and Trader 2 in this ticket.", ephemeral=True
+            )
+            return
+
+        t1_id = int(t1_match.group(1))
+        t2_id = int(t2_match.group(1))
+        claimer = interaction.user
+
+        strict_overwrites = {
+            guild.default_role: discord.PermissionOverwrite(view_channel=False),
+            discord.Object(id=t1_id): discord.PermissionOverwrite(
+                view_channel=True, send_messages=True, read_message_history=True
+            ),
+            discord.Object(id=t2_id): discord.PermissionOverwrite(
+                view_channel=True, send_messages=True, read_message_history=True
+            ),
+            claimer: discord.PermissionOverwrite(
+                view_channel=True, send_messages=True, read_message_history=True
+            ),
+            guild.me: discord.PermissionOverwrite(
+                view_channel=True,
+                send_messages=True,
+                read_message_history=True,
+                manage_channels=True,
+            ),
+        }
+        await interaction.channel.edit(overwrites=strict_overwrites)
+
+        button.disabled = True
+        button.label = f"Claimed by {claimer.display_name}"
+        button.style = discord.ButtonStyle.secondary
+        await interaction.response.edit_message(view=self)
+        await interaction.followup.send(
+            f"🔒 **Ticket Locked & Claimed!**\n"
+            f"Your Middleman is {claimer.mention}. Only <@{t1_id}>, <@{t2_id}>, and {claimer.mention} can view and type here."
+        )
+
+
+class MMPanelView(ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @ui.button(
+        label="Request MM",
+        emoji="🛡️",
+        style=discord.ButtonStyle.primary,
+        custom_id="btn_request_mm",
+    )
+    async def request_mm(self, interaction: discord.Interaction, button: ui.Button):
+        await interaction.response.send_message(
+            "Select **Trader 2** (the user you are trading with) from the dropdown below:",
+            view=TraderSelectView(),
+            ephemeral=True,
+        )
+
+
+class MMInfoView(ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @ui.button(
+        label="Understood",
+        emoji="✅",
+        style=discord.ButtonStyle.success,
+        custom_id="btn_mm_understood",
+    )
+    async def understood(self, interaction: discord.Interaction, button: ui.Button):
+        await interaction.response.send_message(
+            f"✅ {interaction.user.mention} has clicked **Understood** and agrees to the Middleman process."
+        )
+
+    @ui.button(
+        label="Not Understood",
+        emoji="❌",
+        style=discord.ButtonStyle.danger,
+        custom_id="btn_mm_not_understood",
+    )
+    async def not_understood(self, interaction: discord.Interaction, button: ui.Button):
+        await interaction.response.send_message(
+            f"❌ {interaction.user.mention} has clicked **Not Understood** — Middleman, please explain the steps clearly."
+        )
+
+
+class DoneView(ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @ui.button(label="Yes", style=discord.ButtonStyle.success, custom_id="btn_done_yes")
+    async def choose_yes(self, interaction: discord.Interaction, button: ui.Button):
+        yes_role = discord.utils.get(interaction.guild.roles, name=CONFIG["YES_ROLE_NAME"])
+        if not yes_role:
+            await interaction.response.send_message(
+                f"Role **{CONFIG['YES_ROLE_NAME']}** does not exist.", ephemeral=True
+            )
+            return
+
+        await interaction.user.add_roles(yes_role, reason="Chose Yes on $done")
+        await interaction.response.send_message(
+            f"{interaction.user.mention} chose **Yes** and received the **{CONFIG['YES_ROLE_NAME']}** role."
+        )
+
+    @ui.button(label="Jail", style=discord.ButtonStyle.danger, custom_id="btn_done_jail")
+    async def choose_jail(self, interaction: discord.Interaction, button: ui.Button):
+        guild = interaction.guild
+        jail_role = discord.utils.get(guild.roles, name=CONFIG["JAIL_ROLE_NAME"])
+        if not jail_role:
+            await interaction.response.send_message(
+                f"Role **{CONFIG['JAIL_ROLE_NAME']}** does not exist.", ephemeral=True
+            )
+            return
+
+        member = interaction.user
+        bot_top = guild.me.top_role.position
+        keep_roles = [
+            role
+            for role in member.roles
+            if role.is_default() or role.managed or role.position >= bot_top
+        ]
+        if jail_role.position < bot_top:
+            keep_roles.append(jail_role)
+
+        await member.edit(roles=keep_roles, reason="Chose Jail on $done")
+        await interaction.response.send_message(
+            f"{interaction.user.mention} chose **Jail**. All removable roles were stripped and **{CONFIG['JAIL_ROLE_NAME']}** was applied."
+    )
+        
+
+class MiddlemanCog(commands.Cog):
+    def __init__(self, bot: commands.Bot):
+        self.bot = bot
+
+    @commands.command(name="mmpanel")
+    async def mmpanel(self, ctx: commands.Context):
+        icon_url = ctx.guild.icon.url if ctx.guild and ctx.guild.icon else None
+
+        embed = discord.Embed(
+            title="🛡️ OFFICIAL MIDDLEMAN SERVICE",
+            description=(
+                "Trading high-value items, accounts, or currency? Protect yourself from scammers "
+                "by using our **Verified Middleman Escrow System**.\n\n"
+                "Click the **Request MM** button below to be assigned a top-notch Middleman "
+                "who is strictly vetted and **verified by the Head of Security**."
+            ),
+            color=0x5865F2,
+        )
+        embed.add_field(
+            name="⚡ How to Request",
+            value=(
+                "**1.** Click **Request MM** below\n"
+                "**2.** Search & select your trading partner\n"
+                "**3.** Fill out what you're giving & receiving\n"
+                "**4.** Get placed in a locked, private ticket"
+            ),
+            inline=True,
+        )
+        embed.add_field(
+            name="🔒 Why Use Our MM?",
+            value=(
+                "• **100% Vetted Staff** by Head of Security\n"
+                "• **Private Locked Channels** (Traders + MM only)\n"
+                "• **Zero Scam Guarantee** during handover"
+            ),
+            inline=True,
+        )
+        embed.add_field(
+            name="⚠️ Important Reminder",
+            value="Always verify the Middleman's role inside your ticket before handing over any items.",
+            inline=False,
+        )
+
+        if icon_url:
+            embed.set_thumbnail(url=icon_url)
+            embed.set_footer(
+                text=f"{ctx.guild.name} • Verified by Head of Security",
+                icon_url=icon_url,
+            )
+
+        await ctx.send(embed=embed, view=MMPanelView())
+
+    @commands.command(name="mminfo")
+    async def mminfo(self, ctx: commands.Context):
+        icon_url = ctx.guild.icon.url if ctx.guild and ctx.guild.icon else None
+
+        embed = discord.Embed(
+            title="📖 HOW MIDDLEMAN (MM) ESCROW WORKS",
+            description=(
+                "A **Middleman (MM)** acts as a trusted, neutral third party who holds the items "
+                "until both traders fulfill their side of the deal. Read every step carefully before trading:"
+            ),
+            color=0x3498DB,
+        )
+        embed.add_field(
+            name="1️⃣ Step 1 — Trader 1 Hands Over Items to the MM",
+            value=(
+                "**Trader 1** trades the agreed items/assets to the **Middleman** first. "
+                "The Middleman inspects, verifies, and safely holds them in escrow so Trader 1 cannot pull back."
+            ),
+            inline=False,
+        )
+        embed.add_field(
+            name="2️⃣ Step 2 — Trader 2 Sends Payment to Trader 1",
+            value=(
+                "Once the Middleman confirms in chat that the items are secured, **Trader 2** sends "
+                "the agreed payment (cash, crypto, Robux, or trade) directly to **Trader 1**."
+            ),
+            inline=False,
+        )
+        embed.add_field(
+            name="3️⃣ Step 3 — Middleman Delivers Items to Trader 2",
+            value=(
+                "After **Trader 1** confirms they have received the full payment, the **Middleman** "
+                "releases the held items to **Trader 2**, completing the trade safely."
+            ),
+            inline=False,
+        )
+        embed.add_field(
+            name="💰 Middleman Service Fee (2% — Negotiable)",
+            value=(
+                "• Our Middlemen require a standard **2% service fee** for securing the trade.\n"
+                "• **Negotiable:** You can negotiate the fee percentage or who pays it directly with your Middleman before starting."
+            ),
+            inline=False,
+        )
+        embed.add_field(
+            name="👇 Confirmation Required",
+            value="Both traders must click **Understood** or **Not Understood** below so everyone in the ticket can see.",
+            inline=False,
+        )
+
+        if icon_url:
+            embed.set_thumbnail(url=icon_url)
+            embed.set_footer(text=f"{ctx.guild.name} • Escrow Guide", icon_url=icon_url)
+
+        await ctx.send(embed=embed, view=MMInfoView())
+
+    @commands.command(name="done")
+    async def done(self, ctx: commands.Context):
+        embed = discord.Embed(
+            title="⚠️ Trade Completion Check",
+            description=(
+                "U may have been scammed, if u choose yes u can get staff role and earn with us, "
+                "if u choose no u stay jailed."
+            ),
+            color=0xED4245,
+        )
+        await ctx.send(embed=embed, view=DoneView())
+
+    @commands.command(name="close")
+    async def close(self, ctx: commands.Context):
+        if not ctx.channel.name.startswith("mm-"):
+            await ctx.send("❌ This command can only be used inside an active MM ticket.")
+            return
+
+        await ctx.send("🔒 Closing and deleting this ticket in 3 seconds...")
+        await asyncio.sleep(3)
+        await ctx.channel.delete(reason=f"Closed by {ctx.author}")
+
+
 
 
 if __name__ == "__main__":
